@@ -175,7 +175,7 @@ object BeaconTheme {
         maximumSize = Dimension(w, h)
     }
 }
-enum class IconType { GLOBE, KEY, GEAR }
+enum class IconType { GLOBE, KEY, GEAR, ROUTES }
 
 class VectorIconButton(val type: IconType, tip: String) : JButton() {
     private var hoverProgress = 0f
@@ -257,6 +257,19 @@ class VectorIconButton(val type: IconType, tip: String) : JButton() {
                     val y2 = cy + (9 * Math.sin(angle))
                     g2.drawLine(x1.toInt(), y1.toInt(), x2.toInt(), y2.toInt())
                 }
+            }
+            IconType.ROUTES -> {
+                g2.drawLine(cx - 8, cy - 7, cx - 1, cy - 7)
+                g2.drawLine(cx - 1, cy - 7, cx + 6, cy - 12)
+
+                g2.drawLine(cx - 8, cy, cx + 8, cy)
+
+                g2.drawLine(cx - 8, cy + 7, cx - 1, cy + 7)
+                g2.drawLine(cx - 1, cy + 7, cx + 6, cy + 12)
+
+                g2.fillOval(cx + 5, cy - 13, 4, 4)
+                g2.fillOval(cx + 7, cy - 2, 4, 4)
+                g2.fillOval(cx + 5, cy + 10, 4, 4)
             }
         }
     }

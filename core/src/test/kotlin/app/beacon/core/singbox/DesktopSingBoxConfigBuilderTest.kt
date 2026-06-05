@@ -1,5 +1,7 @@
 package app.beacon.core.singbox
 
+import app.beacon.core.model.RoutingMode
+import app.beacon.core.model.RoutingSettings
 import app.beacon.core.parser.ProfileInputParser
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -19,17 +21,28 @@ class DesktopSingBoxConfigBuilderTest {
             profile = profile,
             settings = SingBoxConfigSettings(
                 inboundMode = InboundMode.Mixed,
-                mixedListenPort = 2080
+                mixedListenPort = 2080,
+                routing = RoutingSettings(
+                    mode = RoutingMode.ProxyAllExcept,
+                    desktopProcesses = listOf("firefox")
+                ),
+                platform = RoutingPlatform.Desktop
             )
         )
 
-        val inbound = Json.parseToJsonElement(config)
-            .jsonObject["inbounds"]!!
+        val json = Json.parseToJsonElement(config).jsonObject
+        val inbound = json["inbounds"]!!
             .jsonArray.first()
+            .jsonObject
+        val processRule = json["route"]!!
+            .jsonObject["rules"]!!
+            .jsonArray[4]
             .jsonObject
 
         assertEquals("mixed", inbound["type"]!!.jsonPrimitive.content)
         assertEquals("127.0.0.1", inbound["listen"]!!.jsonPrimitive.content)
         assertEquals("2080", inbound["listen_port"]!!.jsonPrimitive.content)
+        assertEquals("firefox", processRule["process_name"]!!.jsonArray.first().jsonPrimitive.content)
+        assertEquals("direct", processRule["outbound"]!!.jsonPrimitive.content)
     }
 }

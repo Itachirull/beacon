@@ -1,6 +1,7 @@
 package app.beacon
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
@@ -14,6 +15,8 @@ import androidx.lifecycle.ViewModelProvider
 import app.beacon.ui.BeaconApp
 
 class MainActivity : ComponentActivity() {
+    private var connectAfterLaunchHandled = false
+
     private val viewModel: MainViewModel by viewModels {
         object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -25,7 +28,9 @@ class MainActivity : ComponentActivity() {
     private val vpnPermission = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
-        viewModel.connect()
+        if (it.resultCode == Activity.RESULT_OK) {
+            viewModel.connect()
+        }
     }
 
     private val notificationPermission = registerForActivityResult(
@@ -34,15 +39,32 @@ class MainActivity : ComponentActivity() {
         requestVpnPermissionThenConnect()
     }
 
+    private val exportJournalDocument = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportJournalTo(uri, contentResolver)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         setContent {
             BeaconApp(
                 viewModel = viewModel,
-                onConnectRequested = ::requestPermissionsThenConnect
+                onConnectRequested = ::requestPermissionsThenConnect,
+                onExportJournalRequested = ::requestJournalExport
             )
         }
+
+        handleLaunchIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
     }
 
     private fun requestPermissionsThenConnect() {
@@ -59,6 +81,28 @@ class MainActivity : ComponentActivity() {
             vpnPermission.launch(intent)
         } else {
             viewModel.connect()
+        }
+    }
+
+    private fun requestJournalExport() {
+        exportJournalDocument.launch("beacon-journal.txt")
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        if (connectAfterLaunchHandled) return
+        if (intent?.getBooleanExtra(EXTRA_CONNECT_FROM_TILE, false) == true) {
+            connectAfterLaunchHandled = true
+            requestPermissionsThenConnect()
+        }
+    }
+
+    companion object {
+        private const val EXTRA_CONNECT_FROM_TILE = "connect_from_tile"
+
+        fun connectFromTileIntent(context: android.content.Context): Intent {
+            return Intent(context, MainActivity::class.java)
+                .putExtra(EXTRA_CONNECT_FROM_TILE, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
     }
 }

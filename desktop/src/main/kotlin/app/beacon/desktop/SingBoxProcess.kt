@@ -13,6 +13,7 @@ import kotlin.io.path.writeText
 class SingBoxProcess(
     private val binaryLocator: SingBoxBinaryLocator = SingBoxBinaryLocator(),
     private val configFile: Path = DesktopPaths.configFile,
+    private val lastConfigFile: Path = DesktopPaths.lastConfigFile,
     private val logFile: Path = DesktopPaths.logFile,
     private val readyProbeHost: String = "127.0.0.1",
     private val readyProbePort: Int = 9095,
@@ -99,6 +100,7 @@ class SingBoxProcess(
 
     private fun writeConfig(configJson: String) {
         configFile.writeText(configJson)
+        runCatching { lastConfigFile.writeText(configJson) }
     }
 
     private fun rotateLogIfLarge() {

@@ -2,14 +2,18 @@ package app.beacon.desktop
 
 import app.beacon.core.model.DnsMode
 import app.beacon.core.model.ProxyProfile
+import app.beacon.core.model.RoutingMode
+import app.beacon.core.model.RoutingSettings
 import app.beacon.core.net.LatencyProbe
 import app.beacon.core.parser.ProfileInputParser
 import app.beacon.core.singbox.InboundMode
+import app.beacon.core.singbox.RoutingPlatform
 import app.beacon.core.singbox.SingBoxConfigBuilder
 import app.beacon.core.singbox.SingBoxConfigSettings
 import com.formdev.flatlaf.FlatDarkLaf
 import java.awt.BasicStroke
 import java.awt.BorderLayout
+import java.awt.CardLayout
 import java.awt.Color
 import java.awt.Component
 import java.awt.Cursor
@@ -48,14 +52,25 @@ import javax.swing.JLabel
 import javax.swing.JMenuItem
 import javax.swing.JOptionPane
 import javax.swing.JPanel
+import javax.swing.DefaultListModel
+import javax.swing.JList
 import javax.swing.JPopupMenu
+import javax.swing.JRadioButton
+import javax.swing.JScrollPane
+import javax.swing.JTabbedPane
+import javax.swing.JTextArea
+import javax.swing.JTextField
 import javax.swing.JToggleButton
+import javax.swing.ListSelectionModel
 import javax.swing.SwingConstants
+import java.util.Locale
 import javax.swing.SwingUtilities
 import javax.swing.Timer
 import javax.swing.ToolTipManager
 import javax.swing.UIManager
 import javax.swing.border.EmptyBorder
+import javax.swing.event.DocumentEvent
+import javax.swing.event.DocumentListener
 import kotlin.io.path.createFile
 import kotlin.io.path.exists
 import kotlin.system.exitProcess
@@ -172,6 +187,9 @@ class BeaconDesktop(
     private val btnKeys = VectorIconButton(IconType.KEY, "").apply {
         addActionListener { openKeys() }
     }
+    private val btnRouting = VectorIconButton(IconType.ROUTES, "").apply {
+        addActionListener { openRoutingSettings() }
+    }
     private val btnSettings = VectorIconButton(IconType.GEAR, "").apply {
         addActionListener { openSettings() }
     }
@@ -215,8 +233,8 @@ class BeaconDesktop(
         frame = JFrame("Beacon").apply {
             defaultCloseOperation = JFrame.DO_NOTHING_ON_CLOSE
             minimumSize = Dimension(
-                minOf(740, windowSize.width),
-                minOf(540, windowSize.height)
+                minOf(880, windowSize.width),
+                minOf(680, windowSize.height)
             )
             preferredSize = windowSize
             iconImage = appIcon
@@ -252,8 +270,8 @@ class BeaconDesktop(
         val bounds = GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
         val maxW = (bounds.width - 32).coerceAtLeast(640)
         val maxH = (bounds.height - 32).coerceAtLeast(520)
-        val width = 960.coerceAtMost(maxW).coerceAtLeast(720.coerceAtMost(maxW))
-        val height = 720.coerceAtMost(maxH).coerceAtLeast(540.coerceAtMost(maxH))
+        val width = 1120.coerceAtMost(maxW).coerceAtLeast(880.coerceAtMost(maxW))
+        val height = 820.coerceAtMost(maxH).coerceAtLeast(680.coerceAtMost(maxH))
         return Dimension(width, height)
     }
 
@@ -267,7 +285,13 @@ class BeaconDesktop(
         }.apply {
             isOpaque = true
             add(topBar(), BorderLayout.NORTH)
-            add(centerStack(), BorderLayout.CENTER)
+            add(JScrollPane(centerStack()).apply {
+                border = null
+                isOpaque = false
+                viewport.isOpaque = false
+                verticalScrollBar.unitIncrement = 16
+                horizontalScrollBarPolicy = JScrollPane.HORIZONTAL_SCROLLBAR_NEVER
+            }, BorderLayout.CENTER)
         }
     }
 
@@ -282,6 +306,8 @@ class BeaconDesktop(
             add(Box.createHorizontalStrut(4))
             add(btnKeys)
             add(Box.createHorizontalStrut(4))
+            add(btnRouting)
+            add(Box.createHorizontalStrut(4))
             add(btnSettings)
         }
         add(right, BorderLayout.EAST)
@@ -290,20 +316,20 @@ class BeaconDesktop(
     private fun centerStack(): JPanel = JPanel().apply {
         isOpaque = false
         layout = BoxLayout(this, BoxLayout.Y_AXIS)
-        border = EmptyBorder(0, 18, 0, 18)
+        border = EmptyBorder(8, 24, 18, 24)
 
-        add(Box.createVerticalStrut(2))
+        add(Box.createVerticalStrut(4))
 
         hero.alignmentX = Component.CENTER_ALIGNMENT
         add(hero)
 
-        add(Box.createVerticalStrut(6))
-        add(statusRow())
         add(Box.createVerticalStrut(10))
+        add(statusRow())
+        add(Box.createVerticalStrut(14))
         add(mainBtn.also { it.alignmentX = Component.CENTER_ALIGNMENT })
-        add(Box.createVerticalStrut(12))
-        add(modeControls())
         add(Box.createVerticalStrut(16))
+        add(modeControls())
+        add(Box.createVerticalStrut(18))
         add(statsRow())
         add(Box.createVerticalGlue())
     }
@@ -337,8 +363,8 @@ class BeaconDesktop(
         isOpaque = false
         layout = GridLayout(1, 3, 14, 0)
         alignmentX = Component.CENTER_ALIGNMENT
-        maximumSize = Dimension(680, 96)
-        preferredSize = Dimension(680, 96)
+        maximumSize = Dimension(760, 96)
+        preferredSize = Dimension(760, 96)
 
         pingCard = statCard(pingValue, pingLabel, T.ACCENT_LIGHT,
             L.t("<html>Задержка до сервера в миллисекундах.<br>Чем меньше — тем отзывчивее соединение.</html>",
@@ -393,7 +419,7 @@ class BeaconDesktop(
             val wasConnected = connected
             state = state.copy(inboundMode = mode); persist()
             refresh()
-            if (wasConnected) reconnectAfterModeChange()
+            if (wasConnected) reconnectAfterConfigChange()
         }
         proxyModeBtn.toolTipText =
             L.t("<html><b>Proxy</b> — VPN только для браузера и приложений с поддержкой прокси.<br>" +
@@ -553,7 +579,7 @@ class BeaconDesktop(
             return
         }
 
-        if (wasConnected) reconnectAfterModeChange()
+        if (wasConnected) reconnectAfterConfigChange()
     }
 
     private fun registerWarp(afterSuccess: (() -> Unit)? = null, reconnectOnSuccess: Boolean = true) {
@@ -571,7 +597,7 @@ class BeaconDesktop(
                         persist()
                         registeringWarp = false
                         refresh()
-                        if (wasConnected && reconnectOnSuccess) reconnectAfterModeChange()
+                        if (wasConnected && reconnectOnSuccess) reconnectAfterConfigChange()
                         successCallback = afterSuccess
                     },
                     onFailure = { err ->
@@ -680,7 +706,7 @@ class BeaconDesktop(
             add(rightWrap, BorderLayout.EAST)
         }
 
-        val card = T.card().apply {
+        val generalCard = T.card().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             alignmentX = 0f
             border = EmptyBorder(12, 14, 12, 14)
@@ -708,8 +734,7 @@ class BeaconDesktop(
                 langBox
             ))
         }
-        content.add(card)
-
+        content.add(generalCard)
         content.add(Box.createVerticalStrut(14))
 
         val restoreCard = T.card().apply {
@@ -777,8 +802,447 @@ class BeaconDesktop(
         }
         content.add(closeRow)
 
-        dlg.contentPane = content
-        dlg.size = Dimension(520, 660)
+        dlg.contentPane = JScrollPane(content).apply {
+            border = null
+            viewport.background = T.BG_BOT
+            verticalScrollBar.unitIncrement = 16
+        }
+        dlg.size = Dimension(620, 640)
+        dlg.setLocationRelativeTo(frame)
+        dlg.isVisible = true
+    }
+
+    private fun openRoutingSettings() {
+        val dlg = JDialog(frame, L.t("Маршруты", "Routing"), true)
+        val content = object : JPanel() {
+            override fun paintComponent(g: Graphics) {
+                g.color = T.BG_BOT; g.fillRect(0, 0, width, height)
+            }
+        }.apply {
+            isOpaque = true
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            border = EmptyBorder(18, 20, 18, 20)
+        }
+
+        fun multilineArea(initial: List<String>, rows: Int = 3) = JTextArea(RoutingSettings.toMultiline(initial)).apply {
+            lineWrap = true
+            wrapStyleWord = true
+            this.rows = rows
+            background = T.BG_INPUT
+            foreground = T.TEXT
+            caretColor = T.TEXT
+            border = EmptyBorder(8, 10, 8, 10)
+            font = font.deriveFont(12f)
+        }
+
+        fun appendMultilineValue(area: JTextArea, value: String) {
+            val updated = RoutingSettings.parseMultiline(
+                listOf(area.text, value).filter { it.isNotBlank() }.joinToString("\n")
+            )
+            area.text = RoutingSettings.toMultiline(updated)
+        }
+
+        fun chooseRunningProcess(): String? {
+            val processes = mutableListOf<String>()
+            ProcessHandle.allProcesses().forEach { handle ->
+                runCatching {
+                    handle.info().command().orElse(null)
+                        ?.let { Path.of(it).fileName?.toString() }
+                        ?: handle.info().commandLine().orElse(null)
+                            ?.substringBefore(' ')
+                            ?.substringAfterLast('\\')
+                            ?.substringAfterLast('/')
+                }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }?.let { processes += it }
+            }
+
+            val sortedProcesses = processes
+                .distinctBy { it.lowercase(Locale.getDefault()) }
+                .sortedWith(String.CASE_INSENSITIVE_ORDER)
+
+            if (sortedProcesses.isEmpty()) {
+                showError(L.t("не удалось получить список процессов", "failed to get process list"))
+                return null
+            }
+
+            val picker = JDialog(dlg, L.t("Добавить процесс", "Add process"), true)
+            val listModel = DefaultListModel<String>().apply { sortedProcesses.forEach(::addElement) }
+            val processList = JList(listModel).apply {
+                selectionMode = ListSelectionModel.SINGLE_SELECTION
+                selectedIndex = 0
+                background = T.BG_INPUT
+                foreground = T.TEXT
+            }
+            val searchField = JTextField().apply {
+                background = T.BG_INPUT
+                foreground = T.TEXT
+                caretColor = T.TEXT
+                toolTipText = L.t("Начни вводить имя процесса", "Start typing a process name")
+            }
+
+            fun refreshList() {
+                val query = searchField.text.trim().lowercase(Locale.getDefault())
+                val filtered = if (query.isBlank()) {
+                    sortedProcesses
+                } else {
+                    sortedProcesses.filter { it.lowercase(Locale.getDefault()).contains(query) }
+                }
+                listModel.clear()
+                filtered.forEach(listModel::addElement)
+                if (listModel.size() > 0) processList.selectedIndex = 0
+            }
+
+            searchField.document.addDocumentListener(object : DocumentListener {
+                override fun insertUpdate(e: DocumentEvent?) = refreshList()
+                override fun removeUpdate(e: DocumentEvent?) = refreshList()
+                override fun changedUpdate(e: DocumentEvent?) = refreshList()
+            })
+
+            var selected: String? = null
+            processList.addMouseListener(object : MouseAdapter() {
+                override fun mouseClicked(e: MouseEvent) {
+                    if (e.clickCount == 2) {
+                        selected = processList.selectedValue
+                        picker.dispose()
+                    }
+                }
+            })
+
+            val body = JPanel(BorderLayout(0, 8)).apply {
+                isOpaque = false
+                border = EmptyBorder(14, 14, 14, 14)
+                add(JLabel(L.t("Поиск процесса", "Process search")).apply {
+                    foreground = T.TEXT
+                    font = font.deriveFont(Font.BOLD, 12f)
+                }, BorderLayout.NORTH)
+            }
+            val center = JPanel(BorderLayout(0, 8)).apply {
+                isOpaque = false
+                add(searchField, BorderLayout.NORTH)
+                add(JScrollPane(processList).apply {
+                    border = BorderFactory.createLineBorder(T.BORDER, 1)
+                    preferredSize = Dimension(360, 320)
+                    viewport.background = T.BG_INPUT
+                }, BorderLayout.CENTER)
+            }
+            body.add(center, BorderLayout.CENTER)
+            val actions = JPanel().apply {
+                isOpaque = false
+                layout = BoxLayout(this, BoxLayout.X_AXIS)
+                add(T.accentButton(L.t("Добавить", "Add")).apply {
+                    preferredSize = Dimension(130, 34)
+                    addActionListener {
+                        selected = processList.selectedValue
+                        picker.dispose()
+                    }
+                })
+                add(Box.createHorizontalStrut(8))
+                add(T.ghostButton(L.t("Отмена", "Cancel")).apply {
+                    preferredSize = Dimension(120, 34)
+                    addActionListener { picker.dispose() }
+                })
+            }
+            body.add(actions, BorderLayout.SOUTH)
+
+            picker.contentPane = body
+            picker.pack()
+            picker.minimumSize = Dimension(420, 440)
+            picker.setLocationRelativeTo(dlg)
+            picker.isVisible = true
+            return selected
+        }
+
+        fun routingBlock(titleText: String, descText: String, area: JTextArea, extraButton: JButton? = null, compactHeight: Int = 84): JPanel = JPanel().apply {
+            isOpaque = false
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            border = EmptyBorder(2, 0, 2, 0)
+            add(JLabel(titleText).apply {
+                foreground = T.TEXT
+                font = font.deriveFont(Font.BOLD, 12f)
+                alignmentX = 0f
+            })
+            add(Box.createVerticalStrut(2))
+            add(JLabel(descText).apply {
+                foreground = T.MUTED
+                font = font.deriveFont(Font.PLAIN, 10f)
+                alignmentX = 0f
+            })
+            add(Box.createVerticalStrut(5))
+            add(JScrollPane(area).apply {
+                alignmentX = 0f
+                border = BorderFactory.createLineBorder(T.BORDER, 1)
+                preferredSize = Dimension(360, compactHeight)
+                minimumSize = Dimension(220, compactHeight)
+                maximumSize = Dimension(Int.MAX_VALUE, compactHeight + 10)
+                viewport.background = T.BG_INPUT
+            })
+            extraButton?.let {
+                add(Box.createVerticalStrut(6))
+                add(it.apply {
+                    alignmentX = 0f
+                    preferredSize = Dimension(170, 30)
+                    maximumSize = Dimension(170, 30)
+                })
+            }
+        }
+
+        fun infoButton(text: String) = T.ghostButton("?").apply {
+            toolTipText = text
+            preferredSize = Dimension(32, 28)
+            maximumSize = Dimension(32, 28)
+            minimumSize = Dimension(32, 28)
+            font = font.deriveFont(Font.BOLD, 12f)
+        }
+
+        fun twoColumnRow(left: JPanel, right: JPanel): JPanel = JPanel(GridLayout(1, 2, 10, 0)).apply {
+            isOpaque = false
+            alignmentX = 0f
+            add(left)
+            add(right)
+        }
+
+        val routing = state.routing.ensureDefaults()
+        var selectedMode = routing.mode
+        val proxyDraft = RoutingSettings.parseMultiline(
+            RoutingSettings.toMultiline(
+                if (routing.mode == RoutingMode.ProxyAllExcept) routing.exceptionDomains else RoutingSettings.defaults().exceptionDomains
+            ),
+            lowercase = true
+        ).toMutableList()
+        val directDraft = RoutingSettings.parseMultiline(
+            RoutingSettings.toMultiline(
+                if (routing.mode == RoutingMode.DirectAllExcept) routing.exceptionDomains else emptyList()
+            ),
+            lowercase = true
+        ).toMutableList()
+        val proxyCidrsDraft = RoutingSettings.parseMultiline(
+            RoutingSettings.toMultiline(
+                if (routing.mode == RoutingMode.ProxyAllExcept) routing.exceptionCidrs else emptyList()
+            )
+        ).toMutableList()
+        val directCidrsDraft = RoutingSettings.parseMultiline(
+            RoutingSettings.toMultiline(
+                if (routing.mode == RoutingMode.DirectAllExcept) routing.exceptionCidrs else emptyList()
+            )
+        ).toMutableList()
+        val proxyProcessesDraft = RoutingSettings.parseMultiline(
+            RoutingSettings.toMultiline(
+                if (routing.mode == RoutingMode.ProxyAllExcept) routing.desktopProcesses else emptyList()
+            )
+        ).toMutableList()
+        val directProcessesDraft = RoutingSettings.parseMultiline(
+            RoutingSettings.toMultiline(
+                if (routing.mode == RoutingMode.DirectAllExcept) routing.desktopProcesses else emptyList()
+            )
+        ).toMutableList()
+
+        val exceptionDomainsArea = multilineArea(if (selectedMode == RoutingMode.ProxyAllExcept) proxyDraft else directDraft)
+        val exceptionCidrsArea = multilineArea(if (selectedMode == RoutingMode.ProxyAllExcept) proxyCidrsDraft else directCidrsDraft)
+        val processArea = multilineArea(if (selectedMode == RoutingMode.ProxyAllExcept) proxyProcessesDraft else directProcessesDraft, rows = 4)
+        val warpDomainsArea = multilineArea(routing.warpDomains)
+        val warpCidrsArea = multilineArea(routing.warpCidrs)
+
+        fun snapshotCurrentModeDrafts() {
+            val parsedDomains = RoutingSettings.parseMultiline(exceptionDomainsArea.text, lowercase = true)
+            val parsedCidrs = RoutingSettings.parseMultiline(exceptionCidrsArea.text)
+            val parsedProcesses = RoutingSettings.parseMultiline(processArea.text)
+            when (selectedMode) {
+                RoutingMode.ProxyAllExcept -> {
+                    proxyDraft.clear(); proxyDraft.addAll(parsedDomains)
+                    proxyCidrsDraft.clear(); proxyCidrsDraft.addAll(parsedCidrs)
+                    proxyProcessesDraft.clear(); proxyProcessesDraft.addAll(parsedProcesses)
+                }
+                RoutingMode.DirectAllExcept -> {
+                    directDraft.clear(); directDraft.addAll(parsedDomains)
+                    directCidrsDraft.clear(); directCidrsDraft.addAll(parsedCidrs)
+                    directProcessesDraft.clear(); directProcessesDraft.addAll(parsedProcesses)
+                }
+            }
+        }
+
+        fun restoreDraftsForMode(mode: RoutingMode) {
+            val domains = if (mode == RoutingMode.ProxyAllExcept) proxyDraft else directDraft
+            val cidrs = if (mode == RoutingMode.ProxyAllExcept) proxyCidrsDraft else directCidrsDraft
+            val processes = if (mode == RoutingMode.ProxyAllExcept) proxyProcessesDraft else directProcessesDraft
+            exceptionDomainsArea.text = RoutingSettings.toMultiline(domains)
+            exceptionCidrsArea.text = RoutingSettings.toMultiline(cidrs)
+            processArea.text = RoutingSettings.toMultiline(processes)
+        }
+
+        content.add(JLabel(L.t("Маршруты", "Routing")).apply {
+            foreground = T.TEXT; font = font.deriveFont(Font.BOLD, 20f); alignmentX = 0f
+        })
+        content.add(Box.createVerticalStrut(4))
+        content.add(JLabel(L.t(
+            "Выбери режим и задай исключения. После сохранения активное подключение переустановится.",
+            "Choose a mode and edit exceptions. Saving will reconnect the active connection."
+        )).apply {
+            foreground = T.MUTED; font = font.deriveFont(Font.PLAIN, 11f); alignmentX = 0f
+        })
+        content.add(Box.createVerticalStrut(10))
+
+        val modeCard = T.card().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            alignmentX = 0f
+            maximumSize = Dimension(Int.MAX_VALUE, 132)
+            border = EmptyBorder(12, 14, 12, 14)
+        }
+
+        val proxyAllRadio = JRadioButton(L.t("Проксировать всё, кроме…", "Proxy everything except…")).apply {
+            isOpaque = false
+            foreground = T.TEXT
+            font = font.deriveFont(Font.BOLD, 12f)
+            isSelected = selectedMode == RoutingMode.ProxyAllExcept
+            toolTipText = L.t(
+                "По умолчанию весь трафик идёт через TUN/proxy. Домены, IP и приложения из списка идут напрямую.",
+                "By default all traffic goes through TUN/proxy. Domains, IPs and apps from the list go direct."
+            )
+            addActionListener {
+                snapshotCurrentModeDrafts()
+                selectedMode = RoutingMode.ProxyAllExcept
+                restoreDraftsForMode(selectedMode)
+            }
+        }
+        val directAllRadio = JRadioButton(L.t("Напрямую всё, кроме…", "Direct everything except…")).apply {
+            isOpaque = false
+            foreground = T.TEXT
+            font = font.deriveFont(Font.BOLD, 12f)
+            isSelected = selectedMode == RoutingMode.DirectAllExcept
+            toolTipText = L.t(
+                "По умолчанию весь трафик идёт напрямую. Домены, IP и приложения из списка идут через TUN/proxy.",
+                "By default all traffic goes direct. Domains, IPs and apps from the list go through TUN/proxy."
+            )
+            addActionListener {
+                snapshotCurrentModeDrafts()
+                selectedMode = RoutingMode.DirectAllExcept
+                restoreDraftsForMode(selectedMode)
+            }
+        }
+        ButtonGroup().apply {
+            add(proxyAllRadio)
+            add(directAllRadio)
+        }
+
+        fun modeRow(radio: JRadioButton, tooltip: String) = JPanel(BorderLayout(8, 0)).apply {
+            isOpaque = false
+            border = EmptyBorder(1, 0, 1, 0)
+            add(radio, BorderLayout.CENTER)
+            add(infoButton(tooltip), BorderLayout.EAST)
+        }
+
+        modeCard.add(JLabel(L.t("Режим TUN-маршрутизации", "TUN routing mode")).apply {
+            foreground = T.TEXT; font = font.deriveFont(Font.BOLD, 14f); alignmentX = 0f
+        })
+        modeCard.add(Box.createVerticalStrut(6))
+        modeCard.add(modeRow(proxyAllRadio, proxyAllRadio.toolTipText))
+        modeCard.add(Box.createVerticalStrut(4))
+        modeCard.add(modeRow(directAllRadio, directAllRadio.toolTipText))
+        modeCard.add(Box.createVerticalStrut(2))
+
+        val tunPanel = T.card().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            border = EmptyBorder(12, 14, 12, 14)
+            add(JLabel(L.t("Исключения TUN", "TUN exceptions")).apply {
+                foreground = T.TEXT; font = font.deriveFont(Font.BOLD, 14f); alignmentX = 0f
+            })
+            add(Box.createVerticalStrut(4))
+            add(JLabel(L.t(
+                "Домены работают как suffix match. Один элемент на строку.",
+                "Domains use suffix match. One item per line."
+            )).apply {
+                foreground = T.MUTED; font = font.deriveFont(Font.PLAIN, 10f); alignmentX = 0f
+            })
+            add(Box.createVerticalStrut(8))
+            add(twoColumnRow(
+                routingBlock(L.t("Домены-исключения", "Exception domains"), L.t("example.com", "example.com"), exceptionDomainsArea),
+                routingBlock(L.t("IP/CIDR-исключения", "Exception IP/CIDR"), L.t("1.2.3.0/24", "1.2.3.0/24"), exceptionCidrsArea)
+            ))
+            add(Box.createVerticalStrut(8))
+            add(routingBlock(
+                L.t("Приложения-исключения", "Exception apps"),
+                L.t("chrome.exe / Firefox / Telegram", "chrome.exe / Firefox / Telegram"),
+                processArea,
+                T.ghostButton(L.t("Добавить процесс", "Add process")).apply {
+                    addActionListener { chooseRunningProcess()?.let { appendMultilineValue(processArea, it) } }
+                },
+                compactHeight = 112
+            ))
+        }
+
+        val warpPanel = T.card().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            border = EmptyBorder(12, 14, 12, 14)
+            add(JLabel(L.t("WARP маршруты", "WARP routes")).apply {
+                foreground = T.TEXT; font = font.deriveFont(Font.BOLD, 14f); alignmentX = 0f
+            })
+            add(Box.createVerticalStrut(4))
+            add(JLabel(L.t(
+                "Только явные WARP-правила. Никаких скрытых списков.",
+                "Only explicit WARP rules. No hidden lists."
+            )).apply {
+                foreground = T.MUTED; font = font.deriveFont(Font.PLAIN, 10f); alignmentX = 0f
+            })
+            add(Box.createVerticalStrut(8))
+            add(twoColumnRow(
+                routingBlock(L.t("Домены через WARP", "Domains via WARP"), L.t("google.com", "google.com"), warpDomainsArea),
+                routingBlock(L.t("CIDR через WARP", "CIDR via WARP"), L.t("8.8.8.0/24", "8.8.8.0/24"), warpCidrsArea)
+            ))
+        }
+
+        val tabs = JTabbedPane().apply {
+            background = T.CARD_SOLID
+            foreground = T.TEXT
+            addTab("TUN", tunPanel)
+            addTab("WARP", warpPanel)
+            alignmentX = 0f
+            maximumSize = Dimension(Int.MAX_VALUE, 420)
+            border = BorderFactory.createEmptyBorder()
+        }
+
+        content.add(modeCard)
+        content.add(Box.createVerticalStrut(10))
+        content.add(tabs)
+        content.add(Box.createVerticalStrut(14))
+
+        val actions = JPanel().apply {
+            isOpaque = false
+            layout = BoxLayout(this, BoxLayout.X_AXIS)
+            alignmentX = 0f
+            maximumSize = Dimension(Int.MAX_VALUE, 40)
+            add(T.accentButton(L.t("Сохранить", "Save")).apply {
+                preferredSize = Dimension(160, 36)
+                addActionListener {
+                    snapshotCurrentModeDrafts()
+                    val updatedRouting = RoutingSettings(
+                        mode = selectedMode,
+                        exceptionDomains = if (selectedMode == RoutingMode.ProxyAllExcept) proxyDraft else directDraft,
+                        exceptionCidrs = if (selectedMode == RoutingMode.ProxyAllExcept) proxyCidrsDraft else directCidrsDraft,
+                        warpDomains = RoutingSettings.parseMultiline(warpDomainsArea.text, lowercase = true),
+                        warpCidrs = RoutingSettings.parseMultiline(warpCidrsArea.text),
+                        desktopProcesses = if (selectedMode == RoutingMode.ProxyAllExcept) proxyProcessesDraft else directProcessesDraft
+                    ).asUserConfigured()
+                    val routingChanged = updatedRouting != state.routing
+                    state = state.copy(routing = updatedRouting)
+                    persist()
+                    if (routingChanged && connected) reconnectAfterConfigChange()
+                    dlg.dispose()
+                }
+            })
+            add(Box.createHorizontalStrut(8))
+            add(T.ghostButton(L.t("Отмена", "Cancel")).apply {
+                preferredSize = Dimension(140, 36)
+                addActionListener { dlg.dispose() }
+            })
+        }
+        content.add(actions)
+
+        dlg.contentPane = JScrollPane(content).apply {
+            border = null
+            viewport.background = T.BG_BOT
+            verticalScrollBar.unitIncrement = 16
+            horizontalScrollBarPolicy = JScrollPane.HORIZONTAL_SCROLLBAR_NEVER
+        }
+        dlg.minimumSize = Dimension(780, 700)
+        dlg.size = Dimension(880, 760)
         dlg.setLocationRelativeTo(frame)
         dlg.isVisible = true
     }
@@ -824,7 +1288,9 @@ class BeaconDesktop(
                 warpLocalAddressV6 = warp?.localAddressV6 ?: "",
                 warpPeerPublicKey = warp?.peerPublicKey ?: "",
                 warpEndpoint = warp?.endpoint?.let { WarpManager.resolveEndpoint(it) } ?: "",
-                warpReserved = warp?.reserved ?: listOf(0, 0, 0)
+                warpReserved = warp?.reserved ?: listOf(0, 0, 0),
+                routing = state.routing.ensureDefaults(),
+                platform = RoutingPlatform.Desktop
             )
         )
 
@@ -856,7 +1322,7 @@ class BeaconDesktop(
         }.apply { isDaemon = true; start() }
     }
 
-    private fun reconnectAfterModeChange() {
+    private fun reconnectAfterConfigChange() {
         Thread {
             runCatching { singBox.stop(); systemProxy.restore() }
             SwingUtilities.invokeLater { connected = false; stopMonitoring(); refresh() }
@@ -928,6 +1394,7 @@ class BeaconDesktop(
             // Dynamic translation updates
             btnSubscriptions.toolTipText = L.t("Подписки", "Subscriptions")
             btnKeys.toolTipText = L.t("Управление ключами", "Key Management")
+            btnRouting.toolTipText = L.t("Маршруты", "Routing")
             btnSettings.toolTipText = L.t("Настройки", "Settings")
 
             pingLabel.text = L.t("пинг", "ping")

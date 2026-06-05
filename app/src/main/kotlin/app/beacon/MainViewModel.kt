@@ -1,31 +1,42 @@
 package app.beacon
 
+import android.content.ContentResolver
+import android.net.Uri
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.beacon.core.model.DnsMode
 import app.beacon.core.model.ProxyProfile
+import app.beacon.core.model.RoutingSettings
 import app.beacon.core.model.Subscription
 import app.beacon.core.net.LatencyProbe
 import app.beacon.core.net.SubscriptionFetcher
 import app.beacon.core.parser.ProfileInputParser
 import app.beacon.core.parser.SubscriptionParser
+import app.beacon.core.singbox.RoutingPlatform
 import app.beacon.core.singbox.SingBoxConfigBuilder
 import app.beacon.core.singbox.SingBoxConfigSettings
 import app.beacon.data.BeaconSettings
 import app.beacon.data.ProfileRepository
 import app.beacon.data.SharedPrefsProfileRepository
+import app.beacon.log.AppJournal
 import app.beacon.ui.BeaconTab
 import app.beacon.ui.BeaconUiState
 import app.beacon.ui.ConnectionStatusText
+import app.beacon.ui.JournalUi
 import app.beacon.vpn.SingBoxVpnGateway
+import app.beacon.vpn.TrafficMonitor
+import app.beacon.vpn.TrafficSample
 import app.beacon.vpn.VpnGateway
+import app.beacon.vpn.VpnStatus
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URI
@@ -45,6 +56,12 @@ class MainViewModel(
     private val draftKey = MutableStateFlow("")
     private val lastError = MutableStateFlow<String?>(null)
     private val busy = MutableStateFlow(false)
+    private val traffic = MutableStateFlow(TrafficSample())
+    private val trafficMonitor = TrafficMonitor()
+    private val lastExportedLogPath = MutableStateFlow<String?>(null)
+    private var journalRefreshJob: Job? = null
+    private var lastTrafficLogAtMillis = 0L
+    private var lastTrafficSample = TrafficSample()
 
     private val pingResults = MutableStateFlow<Map<String, Long?>>(emptyMap())
     private val pingingIds = MutableStateFlow<Set<String>>(emptySet())
@@ -85,7 +102,7 @@ class MainViewModel(
         PingSnapshot(results, pinging)
     }
 
-    val state: StateFlow<BeaconUiState> = combine(profileSnapshot, uiInputs, pingSnapshot) { snapshot, inputs, ping ->
+    val state: StateFlow<BeaconUiState> = combine(profileSnapshot, uiInputs, pingSnapshot, AppJournal.logs, lastExportedLogPath) { snapshot, inputs, ping, journalLogs, exportedPath ->
         BeaconUiState(
             selectedTab = inputs.selectedTab,
             profiles = snapshot.profiles,
@@ -97,14 +114,49 @@ class MainViewModel(
             lastError = inputs.lastError ?: inputs.vpnState.error,
             settings = snapshot.settings,
             isBusy = inputs.isBusy,
+            trafficUpBytesPerSec = traffic.value.up,
+            trafficDownBytesPerSec = traffic.value.down,
             pingResults = ping.results,
-            pingingIds = ping.pinging
+            pingingIds = ping.pinging,
+            journal = JournalUi(
+                text = journalLogs,
+                exportedPath = exportedPath,
+                enabled = snapshot.settings.journalEnabled
+            )
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = BeaconUiState()
     )
+
+    init {
+        viewModelScope.launch {
+            AppJournal.setEnabled(repository.currentSettings().journalEnabled)
+            vpnGateway.observeState().collect { vpnState ->
+                if (vpnState.status == VpnStatus.Connected) {
+                    AppJournal.info("vpn", "vpn state -> Connected, starting traffic monitor")
+                    trafficMonitor.start(
+                        onSample = { sample ->
+                            traffic.value = sample
+                            logTrafficSample(sample)
+                        },
+                        onEvent = { message -> AppJournal.info("traffic", message) }
+                    )
+                } else {
+                    AppJournal.info("vpn", "vpn state -> ${vpnState.status}, stopping traffic monitor")
+                    trafficMonitor.stop()
+                    traffic.value = TrafficSample()
+                }
+            }
+        }
+        journalRefreshJob = viewModelScope.launch {
+            while (true) {
+                AppJournal.refreshFromDisk()
+                delay(1000)
+            }
+        }
+    }
 
     fun selectTab(tab: BeaconTab) {
         selectedTab.value = tab
@@ -193,9 +245,19 @@ class MainViewModel(
         }
     }
 
-    fun setDnsMode(mode: DnsMode) {
+    fun saveDnsSettings(mode: DnsMode, customDnsInput: String, useCustomDns: Boolean) {
         runAction {
-            repository.updateSettings(repository.currentSettings().copy(dnsMode = mode))
+            val current = repository.currentSettings()
+            val customDnsServers = if (useCustomDns) parseDnsServers(customDnsInput) else emptyList()
+            val updated = current.copy(
+                dnsMode = mode,
+                customDnsServers = customDnsServers
+            )
+            val changed = current.dnsMode != updated.dnsMode || current.customDnsServers != updated.customDnsServers
+            repository.updateSettings(updated)
+            if (changed && state.value.status == VpnStatus.Connected) {
+                reconnect(updated, "dns change")
+            }
         }
     }
 
@@ -205,25 +267,50 @@ class MainViewModel(
         }
     }
 
+    fun saveRoutingSettings(routing: RoutingSettings) {
+        runAction {
+            AppJournal.info("routing", "saving routing settings mode=${routing.mode} packages=${routing.androidPackages.size}")
+            val current = repository.currentSettings()
+            val updated = current.copy(routing = routing.asUserConfigured())
+            val changed = current.routing.ensureDefaults() != updated.routing.ensureDefaults()
+            repository.updateSettings(updated)
+
+            if (changed && state.value.status == VpnStatus.Connected) {
+                reconnect(updated, "routing change")
+            }
+        }
+    }
+
     fun connect() {
         runAction {
             val profile = repository.currentActiveProfile()
                 ?: throw IllegalStateException("сначала добавь ключ")
-            val settings = repository.currentSettings()
-            val config = configBuilder.build(
-                profile = profile,
-                settings = SingBoxConfigSettings(
-                    dnsMode = settings.dnsMode,
-                    ipv6Enabled = settings.ipv6Enabled
-                )
-            )
-            vpnGateway.connect(config)
+            AppJournal.info("vpn", "connect requested for profile=${profile.name}")
+            connect(profile, repository.currentSettings())
         }
     }
 
     fun disconnect() {
         runAction {
+            AppJournal.info("vpn", "disconnect requested from UI")
             vpnGateway.disconnect()
+            AppJournal.info("vpn", "disconnect request sent to gateway")
+        }
+    }
+
+    fun exportJournalTo(uri: Uri, contentResolver: ContentResolver) {
+        runAction {
+            AppJournal.exportToUri(contentResolver, uri).getOrThrow()
+            lastExportedLogPath.value = uri.toString()
+        }
+    }
+
+    fun setJournalEnabled(enabled: Boolean) {
+        runAction {
+            val current = repository.currentSettings()
+            if (current.journalEnabled == enabled) return@runAction
+            repository.updateSettings(current.copy(journalEnabled = enabled))
+            AppJournal.setEnabled(enabled)
         }
     }
 
@@ -232,12 +319,64 @@ class MainViewModel(
         return host ?: "Подписка"
     }
 
+    private suspend fun reconnect(settings: BeaconSettings, reason: String) {
+        AppJournal.info("vpn", "reconnect requested after $reason")
+        vpnGateway.disconnect()
+        delay(400)
+        val profile = repository.currentActiveProfile()
+            ?: throw IllegalStateException("сначала добавь ключ")
+        connect(profile, settings)
+    }
+
+    private fun parseDnsServers(input: String): List<String> {
+        val values = input
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (values.isEmpty()) {
+            throw IllegalArgumentException("укажи хотя бы один DNS")
+        }
+        return values
+    }
+
+    private fun logTrafficSample(sample: TrafficSample) {
+        val now = System.currentTimeMillis()
+        val changed = sample != lastTrafficSample
+        if (!changed && now - lastTrafficLogAtMillis < 5_000) return
+        if (changed || now - lastTrafficLogAtMillis >= 2_000) {
+            AppJournal.info("traffic", "sample up=${sample.up}B/s down=${sample.down}B/s")
+            lastTrafficLogAtMillis = now
+            lastTrafficSample = sample
+        }
+    }
+
+    private suspend fun connect(profile: ProxyProfile, settings: BeaconSettings) {
+        AppJournal.info("vpn", "building sing-box config for Android")
+        val config = configBuilder.build(
+            profile = profile,
+            settings = SingBoxConfigSettings(
+                dnsMode = settings.dnsMode,
+                customDnsServers = settings.customDnsServers,
+                ipv6Enabled = settings.ipv6Enabled,
+                routing = settings.routing.ensureDefaults(),
+                platform = RoutingPlatform.Android
+            )
+        )
+        AppJournal.info("vpn", "config built, size=${config.length} bytes")
+        vpnGateway.connect(config)
+    }
+
     private fun runAction(block: suspend () -> Unit) {
         viewModelScope.launch {
             busy.value = true
             lastError.value = null
             runCatching { block() }
-                .onFailure { lastError.value = it.message ?: "ошибка" }
+                .onFailure {
+                    val message = it.message ?: "ошибка"
+                    AppJournal.error("viewmodel", message)
+                    lastError.value = message
+                }
             busy.value = false
         }
     }
